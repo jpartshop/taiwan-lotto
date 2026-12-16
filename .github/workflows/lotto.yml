@@ -1,0 +1,108 @@
+name: Taiwan Lotto V2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/lotto.yml']
+  schedule:
+    - cron: '17 14,16 * * *'
+permissions:
+  contents: write
+  pages: write
+concurrency:
+  group: lotto-refresh
+  cancel-in-progress: false
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Validate official draws and update index
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import datetime as dt, json, subprocess
+          path = Path('index.html')
+          page = path.read_text(encoding='utf8')
+          before, sep, tail = page.partition('const rows=')
+          rows, end = json.JSONDecoder().raw_decode(tail)
+          today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+          games = [('大樂透','Lotto649',49),('威力彩','SuperLotto638',38),('今彩539','Daily539',39)]
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          def fetch(api, month):
+              url = f'https://api.taiwanlottery.com/TLCAPIWeB/Lottery/{api}Result?period=&month={month}&pageNum=1&pageSize=50'
+              raw = subprocess.check_output(['curl','-fsS','--retry','3','--max-time','30',url])
+              result = json.loads(raw)
+              data = result['content']
+              draws = data[api[0].lower()+api[1:]+'Res']
+              require(result['rtCode']==0 and len(draws)==data['totalSize'], api+' incomplete')
+              return draws
+          for game, api, limit in games:
+              known = {r[1]:r for r in rows if r[0]==game}
+              latest = max(known)
+              last = dt.date.fromisoformat(known[latest][2])
+              month = last.replace(day=1)
+              seen = set()
+              while month <= today:
+                  key = month.isoformat()[:7]
+                  for item in sorted(fetch(api,key),key=lambda x:int(x['period'])):
+                      p = str(item['period'])
+                      day = dt.date.fromisoformat(item['lotteryDate'][:10])
+                      nums = item['drawNumberSize']
+                      n = 5 if limit==39 else 6
+                      main = nums[:n]
+                      require(len(nums)==(5 if n==5 else 7) and all(type(x)==int for x in nums),p)
+                      require(len(set(main))==n and all(1<=x<=limit for x in main),p)
+                      require(limit!=49 or (1<=nums[-1]<=49 and nums[-1] not in main),p)
+                      require(limit!=38 or 1<=nums[-1]<=8,p)
+                      require(day.replace(day=1)==month and day<=today and p not in seen,p)
+                      seen.add(p)
+                      row = [game,p,day.isoformat(),*sorted(main)]
+                      if n==5:
+                          row.append(None)
+                      row.append(nums[-1] if limit==38 else None)
+                      if p in known:
+                          require(known[p]==row,'Conflicting result '+p)
+                          continue
+                      seq = int(latest[-6:])+1 if day.year==last.year else 1
+                      require(day>last and p==f'{day.year-1911:03d}{seq:06d}', 'Gap or invalid period '+p)
+                      rows.append(row)
+                      last, latest = day,p
+                      print('Added',game,p,day)
+                  month = (month+dt.timedelta(days=32)).replace(day=1)
+              require(latest in seen and max(known) in seen,api+' missing overlap')
+              require((today-last).days<=6,api+' stale data')
+              print(game,latest,last)
+          rows.sort(key=lambda r:r[2],reverse=True)
+          page = before+sep+json.dumps(rows,ensure_ascii=False,separators=(',',':'))+tail[end:]
+          page = page.replace('<h1>樂透分析室</h1>','<h1>樂透分析室 V2.0</h1>')
+          page = page.replace('獎號由站長手動更新。','每日排程核對台彩獎號，請確認各彩種最新日期。')
+          path.write_text(page,encoding='utf8')
+          PY
+      - name: Save and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git diff --quiet -- index.html; then
+            git add index.html
+            git commit -m "Update Taiwan lottery results"
+            git push origin HEAD:main
+          fi
+          url="https://jpartshop.github.io/taiwan-lotto/"
+          current() {
+            curl -fsS --max-time 20 "$url?check=$GITHUB_RUN_ID-$RANDOM" | cmp -s - index.html
+          }
+          if current; then exit 0; fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+          for i in {1..15}; do
+            sleep 15
+            if current; then echo "Verified published site"; exit 0; fi
+          done
+          exit 1
