@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: main
       - name: Validate official draws and update index
@@ -34,7 +34,7 @@ jobs:
           def require(ok, message):
               if not ok:
                   raise ValueError(message)
-          def fetch(api, month):
+          def official(api, month):
               url = f'https://api.taiwanlottery.com/TLCAPIWeB/Lottery/{api}Result?period=&month={month}&pageNum=1&pageSize=50'
               raw = subprocess.check_output(['curl','-fsS','--retry','3','--max-time','30',url])
               result = json.loads(raw)
@@ -42,6 +42,23 @@ jobs:
               draws = data[api[0].lower()+api[1:]+'Res']
               require(result['rtCode']==0 and len(draws)==data['totalSize'], api+' incomplete')
               return draws
+          import re, functools
+          @functools.cache
+          def archive(api):
+              slug = {'Lotto649':'lotto649','SuperLotto638':'super638','Daily539':'daily539'}[api]
+              url = 'https://lotto.novice.tw/game/'+slug
+              html = subprocess.check_output(['curl','-fsS','--retry','2','--max-time','30',url]).decode()
+              text = ' '.join(re.sub(r'<[^>]+>', ' ',html).split())
+              pattern = r'\b([0-9]{9}) ([0-9]{4}-[0-9]{2}-[0-9]{2}) ((?:[0-9]{2} ){%d})' % (5 if api=='Daily539' else 7)
+              found = re.findall(pattern,text)
+              require(len(found)>=3, 'Missing archive for '+api)
+              return [dict(period=p,lotteryDate=d,drawNumberSize=list(map(int,v.split()))) for p,d,v in found]
+          def fetch(api, month):
+              try:
+                  return official(api,month)
+              except (subprocess.CalledProcessError, KeyError, ValueError, TypeError) as error:
+                  print('Using lotto.novice.tw for',api,month,str(error))
+                  return [x for x in archive(api) if x['lotteryDate'].startswith(month)]
           for game, api, limit in games:
               known = {r[1]:r for r in rows if r[0]==game}
               latest = max(known)
@@ -81,7 +98,7 @@ jobs:
           rows.sort(key=lambda r:r[2],reverse=True)
           page = before+sep+json.dumps(rows,ensure_ascii=False,separators=(',',':'))+tail[end:]
           page = page.replace('<h1>樂透分析室</h1>','<h1>樂透分析室 V2.0</h1>')
-          page = page.replace('獎號由站長手動更新。','每日排程核對台彩獎號，請確認各彩種最新日期。')
+          page = page.replace('獎號由站長手動更新。','每日排程查詢台彩，備援來源為 <a href="https://lotto.novice.tw/">樂透初心者</a>。請確認各彩種最新日期。')
           path.write_text(page,encoding='utf8')
           PY
       - name: Save and publish
